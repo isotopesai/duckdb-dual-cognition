@@ -227,7 +227,7 @@ static void EvaluateSystemTwo(DataChunk &args, ExpressionState &state,
             if (payload.size() > o.bytes)
               Fail("System Two packed request exceeds request byte budget");
             auto response = Request(curl, payload, packs[p].items.size(), o,
-                                    ctx, stopped, system_two_metrics);
+                                    ctx, stopped, true);
             const auto model = response.value("model", "");
             if (model.empty() || model.size() > 1024)
               Fail("invalid System Two model response");
@@ -295,7 +295,9 @@ static void EvaluateSystemTwo(DataChunk &args, ExpressionState &state,
     values.emplace_back("cache_hit", Value(hit[r]));
     result.SetValue(r, Value::STRUCT(std::move(values)));
   }
-  system_two_metrics.cache_hits += std::count(hit.begin(), hit.end(), true);
+  UsageCounters(ctx, true).Add(
+      &MetricsCounters::cache_hits,
+      static_cast<uint64_t>(std::count(hit.begin(), hit.end(), true)));
 }
 
 static LogicalType SystemTwoReturnType(bool json) {

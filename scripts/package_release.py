@@ -24,6 +24,8 @@ def release_tag(value: str) -> str:
 
 
 def main() -> None:
+    # The repository building this release (GitHub Actions sets it); upstream when run by hand.
+    repository = os.environ.get("GITHUB_REPOSITORY", "prasanthj/duckdb-dual-cognition")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--tag", required=True, type=release_tag)
     parser.add_argument("--platform", required=True, choices=["linux_amd64", "linux_arm64", "osx_amd64", "osx_arm64"])
@@ -77,7 +79,7 @@ def main() -> None:
                     "SPDXID": "SPDXRef-DOCUMENT",
                     "name": f"duckdb-dual-cognition-{args.tag}-{args.platform}",
                     "documentNamespace": (
-                        f"https://github.com/prasanthj/duckdb-dual-cognition/releases/{args.tag}/"
+                        f"https://github.com/{repository}/releases/{args.tag}/"
                         f"{args.platform}/{commit}"
                     ),
                     "creationInfo": {"created": sbom_created, "creators": ["Tool: scripts/package_release.py"]},

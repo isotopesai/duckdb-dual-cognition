@@ -42,7 +42,7 @@ For standalone System One throughput, scaling measurements, and the streaming im
 - **Nested evidence:** accepts text, JSON, `STRUCT`, `LIST`, and `ARRAY` inputs, so complete row context can stay structured.
 - **Safe reuse:** query-local coalescing is enabled by default; optional per-connection LRU caches add TTL-based reuse across statements.
 - **Production controls:** independent concurrency, byte limits, query budgets, timeouts, retries, cancellation, and strict response validation for each system.
-- **Observable:** `dc_stats()` separates requests, items, cache hits, retries, errors, tokens, bytes, and latency by system.
+- **Observable:** `dc_stats()` separates requests, items, cache hits, retries, errors, tokens, bytes, and latency by system; `dc_connection_stats()` gives the same counts for one connection.
 - **Native releases:** build and test matrices cover DuckDB 1.4.5, 1.5.6 and 2.0.0 on macOS and Linux, x86-64 and ARM64.
 
 ## Quick start
@@ -536,6 +536,12 @@ SELECT * FROM dc_stats() ORDER BY system;
 | `total_latency_ms`, `max_latency_ms` | accumulated and maximum logical-request latency |
 
 Measure the work added by one statement with before/after snapshots because counters are not reset by `dc_cache_clear()`.
+
+`dc_connection_stats()` returns the same columns, counted only for the calling connection. Its counters start at zero when the connection opens and keep adding across every query it runs, so a caller can run many queries and read one total at the end, for example to bill a single job. Other connections, including `cursor()` connections in Python, keep their own counts. Counting adds two atomic increments per request, so it costs nothing measurable.
+
+```sql
+SELECT system, requests, input_tokens, output_tokens FROM dc_connection_stats();
+```
 
 ## Configuration reference
 

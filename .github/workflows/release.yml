@@ -37,7 +37,7 @@ jobs:
             build_jobs: 4
           - platform: osx_arm64
             duckdb_version: '1.4.5'
-            runner: macos-14
+            runner: macos-15
             container: ''
             build_jobs: 3
           - platform: linux_amd64
@@ -57,7 +57,7 @@ jobs:
             build_jobs: 4
           - platform: osx_arm64
             duckdb_version: '1.5.6'
-            runner: macos-14
+            runner: macos-15
             container: ''
             build_jobs: 3
           - platform: linux_amd64
@@ -77,7 +77,7 @@ jobs:
             build_jobs: 4
           - platform: osx_arm64
             duckdb_version: '2.0.0'
-            runner: macos-14
+            runner: macos-15
             container: ''
             build_jobs: 3
     runs-on: ${{ matrix.runner }}
@@ -89,6 +89,8 @@ jobs:
       UV_PYTHON: '3.11'
       DC_RUN_LIVE: '0'
       DUCKDB_VERSION: ${{ matrix.duckdb_version }}
+      # pyright otherwise installs the newest Node, whose pre-release version string nodeenv cannot parse.
+      PYRIGHT_PYTHON_NODE_VERSION: '22.12.0'
     steps:
       - name: Install Linux toolchain
         if: runner.os == 'Linux'
