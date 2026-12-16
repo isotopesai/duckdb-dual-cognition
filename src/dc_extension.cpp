@@ -78,6 +78,34 @@ static void AtomicMax(std::atomic<uint64_t> &target, uint64_t value) {
   }
 }
 
+// The same counters, kept for the life of one DuckDB connection, so a caller
+// can run many queries and read one total at the end (dc_connection_stats).
+// Each request looks up its connection's counters once and then adds to them
+// next to the process-wide ones; nothing calls back into the caller.
+static constexpr const char *CONNECTION_METRICS_KEY = "dc_connection_metrics";
+struct ConnectionMetrics : public ClientContextState {
+  MetricsCounters system_one;
+  MetricsCounters system_two;
+};
+struct UsageCounters {
+  MetricsCounters &process;
+  shared_ptr<ConnectionMetrics> holder;
+  MetricsCounters &connection;
+  UsageCounters(ClientContext &ctx, bool system_two)
+      : process(system_two ? system_two_metrics : metrics),
+        holder(ctx.registered_state->GetOrCreate<ConnectionMetrics>(
+            CONNECTION_METRICS_KEY)),
+        connection(system_two ? holder->system_two : holder->system_one) {}
+  void Add(std::atomic<uint64_t> MetricsCounters::*field, uint64_t value = 1) {
+    (process.*field) += value;
+    (connection.*field) += value;
+  }
+  void Max(std::atomic<uint64_t> MetricsCounters::*field, uint64_t value) {
+    AtomicMax(process.*field, value);
+    AtomicMax(connection.*field, value);
+  }
+};
+
 static void Fail(const std::string &message) {
   throw InvalidInputException("dc: " + message);
 }
@@ -737,8 +765,8 @@ static void RetryWait(ClientContext &ctx, std::atomic<bool> &stop,
 }
 static Json Request(CURL *curl, const string &payload, size_t question_count,
                     const Options &o, ClientContext &ctx,
-                    std::atomic<bool> &stop,
-                    MetricsCounters &counters = metrics) {
+                    std::atomic<bool> &stop, bool system_two = false) {
+  UsageCounters counters(ctx, system_two);
   Gate gate(ctx, stop, o.concurrency);
   Transfer transfer{"", &ctx, &stop, -1};
   curl_easy_reset(curl);
@@ -764,15 +792,15 @@ static Json Request(CURL *curl, const string &payload, size_t question_count,
   curl_easy_setopt(curl, CURLOPT_NOPROGRESS, 0L);
   curl_easy_setopt(curl, CURLOPT_XFERINFOFUNCTION, Progress);
   curl_easy_setopt(curl, CURLOPT_XFERINFODATA, &transfer);
-  counters.requests++;
-  counters.questions += question_count;
+  counters.Add(&MetricsCounters::requests);
+  counters.Add(&MetricsCounters::questions, question_count);
   const auto started = std::chrono::steady_clock::now();
   const auto record_latency = [&]() {
     const auto latency = std::chrono::duration_cast<std::chrono::microseconds>(
                              std::chrono::steady_clock::now() - started)
                              .count();
-    counters.total_latency_us += latency;
-    AtomicMax(counters.max_latency_us, latency);
+    counters.Add(&MetricsCounters::total_latency_us, latency);
+    counters.Max(&MetricsCounters::max_latency_us, latency);
   };
   CURLcode code = CURLE_OK;
   long status = 0;
@@ -780,14 +808,14 @@ static Json Request(CURL *curl, const string &payload, size_t question_count,
     transfer.body.clear();
     transfer.retry_after_ms = -1;
     status = 0;
-    counters.request_bytes += payload.size();
+    counters.Add(&MetricsCounters::request_bytes, payload.size());
     code = curl_easy_perform(curl);
     curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &status);
-    counters.response_bytes += transfer.body.size();
+    counters.Add(&MetricsCounters::response_bytes, transfer.body.size());
     if (code == CURLE_OK && status == 200)
       break;
     if (attempt >= o.retries || !Retryable(code, status)) {
-      counters.errors++;
+      counters.Add(&MetricsCounters::errors);
       record_latency();
       if (code != CURLE_OK)
         Fail("HTTP transport failed (code " + std::to_string(code) +
@@ -795,7 +823,7 @@ static Json Request(CURL *curl, const string &payload, size_t question_count,
       Fail("HTTP status " + std::to_string(status) + " after " +
            std::to_string(attempt + 1) + " attempt(s)");
     }
-    counters.retries++;
+    counters.Add(&MetricsCounters::retries);
     const auto exponential = std::min<int64_t>(
         o.retry_base_ms * (int64_t{1} << attempt), o.retry_max_delay_ms);
     const auto jitter_range = std::max<int64_t>(1, exponential / 4);
@@ -816,14 +844,16 @@ static Json Request(CURL *curl, const string &payload, size_t question_count,
       const auto &reported = response["usage"];
       if (reported.contains("input_tokens") &&
           reported["input_tokens"].is_number_unsigned())
-        counters.input_tokens += reported["input_tokens"].get<uint64_t>();
+        counters.Add(&MetricsCounters::input_tokens,
+                     reported["input_tokens"].get<uint64_t>());
       if (reported.contains("output_tokens") &&
           reported["output_tokens"].is_number_unsigned())
-        counters.output_tokens += reported["output_tokens"].get<uint64_t>();
+        counters.Add(&MetricsCounters::output_tokens,
+                     reported["output_tokens"].get<uint64_t>());
     }
     return response;
   } catch (...) {
-    counters.errors++;
+    counters.Add(&MetricsCounters::errors);
     Fail("provider returned invalid JSON");
   }
   return nullptr;
@@ -1285,7 +1315,9 @@ static void Evaluate(DataChunk &args, ExpressionState &state, Vector &result) {
     values.emplace_back("cache_hit", Value(hit[r]));
     result.SetValue(r, Value::STRUCT(std::move(values)));
   }
-  metrics.cache_hits += std::count(hit.begin(), hit.end(), true);
+  UsageCounters(ctx, false)
+      .Add(&MetricsCounters::cache_hits,
+           static_cast<uint64_t>(std::count(hit.begin(), hit.end(), true)));
 }
 static LogicalType ReturnType(const string &name) {
   if (name == "system_one_resolve")
@@ -1331,16 +1363,12 @@ static unique_ptr<GlobalTableFunctionState>
 StatsInit(ClientContext &, TableFunctionInitInput &) {
   return make_uniq<StatsState>();
 }
-static void StatsScan(ClientContext &, TableFunctionInput &input,
-                      DataChunk &output) {
-  auto &state = input.global_state->Cast<StatsState>();
-  if (state.emitted)
-    return;
-  state.emitted = true;
-  MetricsCounters *sources[] = {&metrics, &system_two_metrics};
+static void EmitStats(DataChunk &output, const MetricsCounters &system_one,
+                      const MetricsCounters &system_two) {
+  const MetricsCounters *sources[] = {&system_one, &system_two};
   const char *systems[] = {"system_one", "system_two"};
   for (idx_t row = 0; row < 2; row++) {
-    auto &source = *sources[row];
+    const auto &source = *sources[row];
     output.SetValue(0, row, Value(systems[row]));
     const uint64_t counters[] = {
         source.requests.load(),      source.questions.load(),
@@ -1359,9 +1387,34 @@ static void StatsScan(ClientContext &, TableFunctionInput &input,
   }
   output.SetCardinality(2);
 }
+static void StatsScan(ClientContext &, TableFunctionInput &input,
+                      DataChunk &output) {
+  auto &state = input.global_state->Cast<StatsState>();
+  if (state.emitted)
+    return;
+  state.emitted = true;
+  EmitStats(output, metrics, system_two_metrics);
+}
+static void ConnectionStatsScan(ClientContext &context,
+                                TableFunctionInput &input, DataChunk &output) {
+  auto &state = input.global_state->Cast<StatsState>();
+  if (state.emitted)
+    return;
+  state.emitted = true;
+  auto connection =
+      context.registered_state->Get<ConnectionMetrics>(CONNECTION_METRICS_KEY);
+  static const MetricsCounters none;
+  if (connection)
+    EmitStats(output, connection->system_one, connection->system_two);
+  else
+    EmitStats(output, none, none);
+}
 static void RegisterStats(ExtensionLoader &loader) {
   TableFunction function("dc_stats", {}, StatsScan, StatsBind, StatsInit);
   loader.RegisterFunction(function);
+  TableFunction connection("dc_connection_stats", {}, ConnectionStatsScan,
+                           StatsBind, StatsInit);
+  loader.RegisterFunction(connection);
 }
 
 static void LoadInternal(ExtensionLoader &loader) {

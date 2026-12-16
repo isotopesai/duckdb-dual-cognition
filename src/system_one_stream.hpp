@@ -21,6 +21,7 @@ struct StreamPack {
 struct StreamState : LocalTableFunctionState {
   ClientContext &ctx;
   bool resolution;
+  UsageCounters usage;
   shared_ptr<QueryState> query;
   std::optional<Options> options;
   std::deque<std::shared_ptr<StreamRow>> rows;
@@ -34,7 +35,7 @@ struct StreamState : LocalTableFunctionState {
   std::exception_ptr error;
 
   explicit StreamState(ClientContext &context, bool resolve = false)
-      : ctx(context), resolution(resolve) {
+      : ctx(context), resolution(resolve), usage(context, false) {
     query = ctx.registered_state->GetOrCreate<QueryState>(
         "dc_system_one_query_state");
   }
@@ -193,7 +194,7 @@ struct StreamState : LocalTableFunctionState {
     rows.push_back(row);
     retained += row->bytes;
     if (!row->owner) {
-      metrics.cache_hits++;
+      usage.Add(&MetricsCounters::cache_hits);
       return true;
     }
     size_t expanded = 0;
