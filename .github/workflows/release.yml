@@ -89,6 +89,8 @@ jobs:
       UV_PYTHON: '3.11'
       DC_RUN_LIVE: '0'
       DUCKDB_VERSION: ${{ matrix.duckdb_version }}
+      # pyright otherwise installs the newest Node, whose pre-release version string nodeenv cannot parse.
+      PYRIGHT_PYTHON_NODE_VERSION: '22.12.0'
     steps:
       - name: Install Linux toolchain
         if: runner.os == 'Linux'
