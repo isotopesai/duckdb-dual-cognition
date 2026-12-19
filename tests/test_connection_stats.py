@@ -1,6 +1,7 @@
 """Per-connection usage: dc_connection_stats() counts only the calling connection's requests."""
 
 import json
+import time
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -121,6 +122,67 @@ def test_failed_request_counts_an_error_and_no_tokens(db: duckdb.DuckDBPyConnect
     with pytest.raises(duckdb.Error, match="400"):
         db.execute("SELECT system_one_noul('x','p')").fetchall()
     assert counted(usage(db)) == (1, 1, 0, 0, 1, 0, 0)
+
+
+STREAM_80 = f"SELECT * FROM system_one_stream((SELECT i, {{'i':i}}, '{QUESTIONS}'::JSON FROM range(80) t(i)))"
+SCALAR_80 = "SELECT system_one_noul({'i':i},'p') FROM range(80) t(i)"
+
+
+@pytest.mark.parametrize("sql", [STREAM_80, SCALAR_80], ids=["stream", "scalar"])
+def test_requests_in_flight_when_another_fails_still_count(db: duckdb.DuckDBPyConnection, stub: Stub, sql: str) -> None:
+    """The provider has already done the work of every request that was sent, so each reply is read and counted."""
+    db.execute("SET dc_system_one_batch_size=10")
+    db.execute("SET dc_system_one_concurrency=4")
+    # Four of the eight requests are sent; the first to arrive fails well before the other three reply.
+    stub.status_sequence = [400]
+    stub.delay_sequence = [0.2]
+    stub.delay = 0.6
+    with pytest.raises(duckdb.Error, match="HTTP status 400"):
+        db.execute(sql).fetchall()
+    # The queued four are never sent.
+    assert len(stub.calls) == 4
+    assert counted(usage(db)) == (4, 40, 0, 0, 1, 30, 15)
+
+
+def test_requests_in_flight_when_a_later_row_is_rejected_still_count(db: duckdb.DuckDBPyConnection, stub: Stub) -> None:
+    """The last row is refused before it is sent, while the stream's earlier request is still waiting for its reply."""
+    db.execute("SET dc_system_one_batch_size=10")
+    stub.delay = 0.4
+    evidence = "CASE WHEN i < 10 THEN 'row ' || i ELSE repeat('x', 2000000) END"
+    with pytest.raises(duckdb.Error, match="byte budget"):
+        stream_of = f"SELECT i, {evidence}, '{QUESTIONS}'::JSON FROM range(11) t(i)"
+        db.execute(f"SELECT * FROM system_one_stream(({stream_of}))").fetchall()
+    assert len(stub.calls) == 1
+    assert counted(usage(db)) == (1, 10, 0, 0, 0, 10, 5)
+
+
+def test_a_failure_stops_retries_of_other_requests(db: duckdb.DuckDBPyConnection, stub: Stub) -> None:
+    db.execute("SET dc_system_one_batch_size=10")
+    db.execute("SET dc_system_one_concurrency=4")
+    stub.status_sequence = [400, 503, 503, 503]
+    stub.delay_sequence = [0.2, 0.4, 0.4, 0.4]
+    with pytest.raises(duckdb.Error, match="HTTP status 400"):
+        db.execute(STREAM_80).fetchall()
+    assert len(stub.calls) == 4
+    stats = usage(db)
+    assert (stats["input_tokens"], stats["output_tokens"]) == (0, 0)
+
+
+@pytest.mark.parametrize("sql", [STREAM_80, SCALAR_80], ids=["stream", "scalar"])
+def test_cancelling_the_query_does_not_wait_for_replies(db: duckdb.DuckDBPyConnection, stub: Stub, sql: str) -> None:
+    db.execute("SET dc_system_one_batch_size=10")
+    stub.delay = 5
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        task = pool.submit(lambda: db.execute(sql).fetchall())
+        deadline = time.monotonic() + 10
+        while not stub.calls and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert stub.calls
+        interrupted = time.monotonic()
+        db.interrupt()
+        with pytest.raises(duckdb.Error):
+            task.result(timeout=10)
+        assert time.monotonic() - interrupted < 3
 
 
 def test_system_two_usage_is_kept_apart(db: duckdb.DuckDBPyConnection, stub: Stub) -> None:
