@@ -34,6 +34,8 @@ class Stub:
         self.active = 0
         self.peak = 0
         self.delay = 0.0
+        # Delays for the first calls, in arrival order; `delay` applies after that.
+        self.delay_sequence: list[float] = []
         self.status = 200
         self.status_sequence: list[int] = []
         self.retry_after: str | None = None
@@ -62,6 +64,7 @@ class Stub:
                 data = json.loads(body)
                 with owner.lock:
                     status = owner.status_sequence.pop(0) if owner.status_sequence else owner.status
+                    delay = owner.delay_sequence.pop(0) if owner.delay_sequence else owner.delay
                     owner.calls.append(
                         {
                             "body": data,
@@ -76,7 +79,7 @@ class Stub:
                     owner.peak = max(owner.peak, owner.active)
                 processing = True
                 try:
-                    time.sleep(owner.delay)
+                    time.sleep(delay)
                     if self.path.endswith("/v1/responses"):
                         user_text = data["input"][1]["content"][0]["text"]
                         items = json.loads(user_text)["items"]

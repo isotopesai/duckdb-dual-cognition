@@ -667,6 +667,7 @@ static Json AwaitFlight(const std::shared_ptr<Flight> &flight,
 struct Transfer {
   string body;
   ClientContext *context;
+  // Set only when a failure elsewhere in the query should abort this transfer.
   std::atomic<bool> *stopped;
   int64_t retry_after_ms = -1;
 };
@@ -716,7 +717,7 @@ static size_t Header(char *data, size_t size, size_t nmemb, void *ptr) {
 }
 static int Progress(void *ptr, curl_off_t, curl_off_t, curl_off_t, curl_off_t) {
   auto &t = *static_cast<Transfer *>(ptr);
-  return ContextInterrupted(*t.context) || t.stopped->load();
+  return ContextInterrupted(*t.context) || (t.stopped && t.stopped->load());
 }
 struct Gate {
   bool held = false;
@@ -768,7 +769,12 @@ static Json Request(CURL *curl, const string &payload, size_t question_count,
                     std::atomic<bool> &stop, bool system_two = false) {
   UsageCounters counters(ctx, system_two);
   Gate gate(ctx, stop, o.concurrency);
-  Transfer transfer{"", &ctx, &stop, -1};
+  // The provider does the work of a System One request once it is sent, so when
+  // another request fails this one still reads its reply and counts the tokens;
+  // the wait is at most the request timeout. Queued requests and retries stop,
+  // and cancelling the query aborts every transfer. System Two replies can take
+  // far longer, so a failure aborts those.
+  Transfer transfer{"", &ctx, system_two ? &stop : nullptr, -1};
   curl_easy_reset(curl);
   struct curl_slist *headers = nullptr;
   headers = curl_slist_append(headers, "Content-Type: application/json");

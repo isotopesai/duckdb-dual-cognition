@@ -593,7 +593,8 @@ SET dc_system_two_max_requests_per_query = 20;
 - Provider errors fail the query; they never become a false predicate, fabricated label, empty summary, or low-confidence result.
 - HTTP 429, HTTP 5xx, and transient transport failures retry with exponential backoff, bounded jitter, and `Retry-After` support.
 - Other HTTP 4xx responses and malformed provider output fail immediately.
-- Cancellation stops queued work and interrupts active transfers. A request already accepted remotely may still be billable.
+- When a System One request fails, queued requests and retries stop, but the requests already sent by the same stream, or by the same input chunk of a scalar function, are read to the end so their tokens are counted. The error can therefore arrive up to one request timeout later. Requests sent by other parallel chunks of the query are aborted, and so are the other transfers after a System Two failure.
+- Cancelling the query stops queued work and interrupts active transfers. A request already accepted remotely may still be billable, and its tokens are not counted.
 - A retry can duplicate remotely accepted work when the response was lost.
 - Request-byte caps, retained-data caps, response validation, and query budgets are checked before or during dispatch.
 - Evidence is sent as untrusted data, separate from provider instructions.

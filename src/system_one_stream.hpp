@@ -39,10 +39,14 @@ struct StreamState : LocalTableFunctionState {
     query = ctx.registered_state->GetOrCreate<QueryState>(
         "dc_system_one_query_state");
   }
-  ~StreamState() override {
+  // Stop queued requests and retries, and read the replies already paid for.
+  void Drain() {
     stopped.store(true);
     for (auto &job : jobs)
       job.wait();
+  }
+  ~StreamState() override {
+    Drain();
     // Owners whose work was never submitted (LIMIT/error) wake any followers.
     pack.refs.clear();
     rows.clear();
@@ -325,27 +329,42 @@ ResolveStreamLocal(ExecutionContext &context, TableFunctionInitInput &,
                    GlobalTableFunctionState *) {
   return make_uniq<StreamState>(context.client, true);
 }
+// DuckDB marks the whole query interrupted once an operator throws, which would
+// abort the requests still in flight, so drain them before the error leaves.
+template <class Body>
+static auto DrainOnError(StreamState &state, Body body) -> decltype(body()) {
+  try {
+    return body();
+  } catch (...) {
+    state.Drain();
+    throw;
+  }
+}
 static OperatorResultType StreamInput(ExecutionContext &,
                                       TableFunctionInput &data,
                                       DataChunk &input, DataChunk &output) {
   auto &state = data.local_state->Cast<StreamState>();
-  while (state.offset < input.size()) {
-    if (state.rows.size() >= 8192 || !state.Add(input, state.offset)) {
-      state.Emit(output);
-      return OperatorResultType::HAVE_MORE_OUTPUT;
+  return DrainOnError(state, [&] {
+    while (state.offset < input.size()) {
+      if (state.rows.size() >= 8192 || !state.Add(input, state.offset)) {
+        state.Emit(output);
+        return OperatorResultType::HAVE_MORE_OUTPUT;
+      }
+      state.offset++;
     }
-    state.offset++;
-  }
-  state.offset = 0;
-  state.Emit(output, false);
-  return OperatorResultType::NEED_MORE_INPUT;
+    state.offset = 0;
+    state.Emit(output, false);
+    return OperatorResultType::NEED_MORE_INPUT;
+  });
 }
 static OperatorFinalizeResultType
 StreamFinal(ExecutionContext &, TableFunctionInput &data, DataChunk &output) {
   auto &state = data.local_state->Cast<StreamState>();
-  state.Emit(output);
-  return state.rows.empty() ? OperatorFinalizeResultType::FINISHED
-                            : OperatorFinalizeResultType::HAVE_MORE_OUTPUT;
+  return DrainOnError(state, [&] {
+    state.Emit(output);
+    return state.rows.empty() ? OperatorFinalizeResultType::FINISHED
+                              : OperatorFinalizeResultType::HAVE_MORE_OUTPUT;
+  });
 }
 static void RegisterStream(ExtensionLoader &loader) {
   TableFunction function("system_one_stream", {LogicalType::TABLE}, nullptr,
