@@ -156,15 +156,23 @@ def test_requests_in_flight_when_a_later_row_is_rejected_still_count(db: duckdb.
     assert counted(usage(db)) == (1, 10, 0, 0, 0, 10, 5)
 
 
-def test_a_failure_stops_retries_of_other_requests(db: duckdb.DuckDBPyConnection, stub: Stub) -> None:
+@pytest.mark.parametrize("sql", [STREAM_80, SCALAR_80], ids=["stream", "scalar"])
+@pytest.mark.parametrize("retry_after", [None, "0"], ids=["backoff", "zero-delay"])
+def test_a_failure_stops_retries_of_other_requests(
+    db: duckdb.DuckDBPyConnection, stub: Stub, sql: str, retry_after: str | None
+) -> None:
+    """The 400 arrives first; the three 503s that follow must not be retried, even with no delay to wait out."""
     db.execute("SET dc_system_one_batch_size=10")
     db.execute("SET dc_system_one_concurrency=4")
     stub.status_sequence = [400, 503, 503, 503]
     stub.delay_sequence = [0.2, 0.4, 0.4, 0.4]
+    stub.retry_after = retry_after
     with pytest.raises(duckdb.Error, match="HTTP status 400"):
-        db.execute(STREAM_80).fetchall()
+        db.execute(sql).fetchall()
     assert len(stub.calls) == 4
     stats = usage(db)
+    # A retry counts only once it is sent.
+    assert (stats["requests"], stats["retries"], stats["errors"]) == (4, 0, 1)
     assert (stats["input_tokens"], stats["output_tokens"]) == (0, 0)
 
 

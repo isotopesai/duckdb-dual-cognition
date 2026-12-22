@@ -829,7 +829,6 @@ static Json Request(CURL *curl, const string &payload, size_t question_count,
       Fail("HTTP status " + std::to_string(status) + " after " +
            std::to_string(attempt + 1) + " attempt(s)");
     }
-    counters.Add(&MetricsCounters::retries);
     const auto exponential = std::min<int64_t>(
         o.retry_base_ms * (int64_t{1} << attempt), o.retry_max_delay_ms);
     const auto jitter_range = std::max<int64_t>(1, exponential / 4);
@@ -842,6 +841,11 @@ static Json Request(CURL *curl, const string &payload, size_t question_count,
                                                        : exponential + jitter,
                           o.retry_max_delay_ms);
     RetryWait(ctx, stop, delay);
+    // The wait checks only while it sleeps: with no delay (Retry-After: 0), or
+    // a failure elsewhere during its last sleep, the retry must still not go.
+    if (ContextInterrupted(ctx) || stop.load())
+      Fail("query cancelled");
+    counters.Add(&MetricsCounters::retries);
   }
   record_latency();
   try {
